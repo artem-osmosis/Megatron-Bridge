@@ -30,16 +30,16 @@ This module provides two bridges:
 """
 
 import logging
+from typing import Dict, Mapping
 
 import torch
+from megatron.core import parallel_state
 
 from megatron.bridge.models.conversion.mapping_registry import MegatronMappingRegistry
-from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge
+from megatron.bridge.models.conversion.model_bridge import MegatronModelBridge, WeightConversionTask
 from megatron.bridge.models.conversion.param_mapping import (
     AutoMapping,
     ConcatenatedQKVMapping,
-    FusedExpertMapping,
-    FusedGatedExpertMapping,
     GatedMLPMapping,
     GDNConv1dMapping,
     GDNLinearMappingSeparate,
@@ -49,16 +49,22 @@ from megatron.bridge.models.conversion.param_mapping import (
 )
 from megatron.bridge.models.hf_pretrained.vlm import PreTrainedVLM
 from megatron.bridge.models.qwen_vl.modelling_qwen3_vl.model import Qwen3VLModel
+from megatron.bridge.models.qwen_vl.qwen3_vl_bridge import (
+    ExpertMLPDownProjMapping,
+    ExpertMLPGateUpProjMapping,
+)
 from megatron.bridge.models.qwen_vl.qwen35_vl_provider import (
     Qwen35VLModelProvider,
     Qwen35VLMoEModelProvider,
 )
+from megatron.bridge.utils.common_utils import extract_expert_number_from_param
 
 
 logger = logging.getLogger(__name__)
 
 _QWEN3_5_DENSE_HF_CLASS_NAME = "Qwen3_5ForConditionalGeneration"
 _QWEN3_5_MOE_HF_CLASS_NAME = "Qwen3_5MoeForConditionalGeneration"
+_MTP_LAYER_MODULE_NAMES = ("transformer_layer", "mtp_model_layer")
 
 
 @MegatronModelBridge.register_bridge(
@@ -89,6 +95,61 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
         >>> bridge = AutoBridge.from_hf_pretrained("Qwen/Qwen3.5-397B-A17B")
         >>> provider = bridge.to_megatron_provider()
     """
+
+    def __init__(self):
+        super().__init__()
+        self.hf_weights_cache: Dict[str, Dict[int, torch.Tensor]] = {}
+
+    def maybe_modify_converted_hf_weight(
+        self,
+        task: WeightConversionTask,
+        converted_weights_dict: Dict[str, torch.Tensor],
+        hf_state_dict: Mapping[str, torch.Tensor],
+    ) -> Dict[str, torch.Tensor]:
+        num_experts = self.hf_config.text_config.num_experts
+        ep_size = parallel_state.get_expert_model_parallel_world_size()
+        experts_per_rank = num_experts // ep_size
+
+        try:
+            local_expert_number = extract_expert_number_from_param(task.param_name) % experts_per_rank
+        except ValueError:
+            # Not an expert parameter
+            return converted_weights_dict
+
+        # Detect if EP gathering was already done by the mapping (e.g., GatedMLPMapping
+        # with is_expert=True calls gather_from_ep_ranks internally). In that case the
+        # dict contains per-expert tensors from ALL EP ranks — just return them directly.
+        if ep_size > 1:
+            expert_ids_in_dict = set()
+            for key in converted_weights_dict:
+                try:
+                    expert_ids_in_dict.add(extract_expert_number_from_param(key))
+                except ValueError:
+                    pass
+            if len(expert_ids_in_dict) > 1:
+                # EP gathering was already done upstream
+                return converted_weights_dict
+
+        result = {}
+        for key, value in converted_weights_dict.items():
+            if key not in self.hf_weights_cache:
+                self.hf_weights_cache[key] = {}
+
+            if ep_size == 1:
+                self.hf_weights_cache[key][local_expert_number] = value
+            else:
+                assert value.shape[0] == ep_size
+                for i, exp_val in enumerate(value):
+                    global_expert_number = local_expert_number + (i * experts_per_rank)
+                    self.hf_weights_cache[key][global_expert_number] = exp_val
+            if len(self.hf_weights_cache[key]) == num_experts:
+                logging.debug(f"All experts are loaded for {key}")
+                merged = torch.cat([self.hf_weights_cache[key][i].unsqueeze(0) for i in range(num_experts)], dim=0)
+                del self.hf_weights_cache[key]
+                result[key] = merged
+            else:
+                logging.debug(f"{len(self.hf_weights_cache[key])}/{num_experts} experts are loaded for {key}")
+        return result
 
     def provider_bridge(self, hf_pretrained: PreTrainedVLM) -> Qwen35VLMoEModelProvider:
         """
@@ -321,14 +382,13 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
                 # Language Model: MoE Expert MLPs (routed experts)
                 # Uses GatedMLPMapping for gate+up projection fusion
                 # =============================================================
-                FusedGatedExpertMapping(
+                ExpertMLPGateUpProjMapping(
                     megatron_param="language_model.decoder.layers.*.mlp.experts.linear_fc1.weight*",
                     hf_param="model.language_model.layers.*.mlp.experts.gate_up_proj",
                 ),
-                FusedExpertMapping(
+                ExpertMLPDownProjMapping(
                     megatron_param="language_model.decoder.layers.*.mlp.experts.linear_fc2.weight*",
                     hf_param="model.language_model.layers.*.mlp.experts.down_proj",
-                    transpose_on_export=True,
                 ),
                 # =============================================================
                 # Language Model: Shared Expert MLPs
@@ -385,48 +445,56 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
             "language_model.mtp.layers.0.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
             "language_model.mtp.layers.0.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
             "language_model.mtp.layers.0.final_layernorm.weight": "mtp.norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.mlp.router.weight": "mtp.layers.0.mlp.gate.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.pre_mlp_layernorm.weight": "mtp.layers.0.post_attention_layernorm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.layer_norm_weight": "mtp.layers.0.input_layernorm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.q_layernorm.weight": "mtp.layers.0.self_attn.q_norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.k_layernorm.weight": "mtp.layers.0.self_attn.k_norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.linear_proj.weight": "mtp.layers.0.self_attn.o_proj.weight",
         }
         for megatron_param, hf_param in mtp_param_mappings.items():
             mapping_list.append(AutoMapping(megatron_param=megatron_param, hf_param=hf_param))
 
-        mapping_list.extend(
-            [
-                QKVMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.self_attention.linear_qkv.weight",
-                    q="mtp.layers.*.self_attn.q_proj.weight",
-                    k="mtp.layers.*.self_attn.k_proj.weight",
-                    v="mtp.layers.*.self_attn.v_proj.weight",
-                ),
-                GatedMLPMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.mlp.experts.linear_fc1.weight*",
-                    gate="mtp.layers.*.mlp.experts.*.gate_proj.weight",
-                    up="mtp.layers.*.mlp.experts.*.up_proj.weight",
-                ),
-                AutoMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.mlp.experts.linear_fc2.weight*",
-                    hf_param="mtp.layers.*.mlp.experts.*.down_proj.weight",
-                ),
-                GatedMLPMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.mlp.shared_experts.linear_fc1.weight",
-                    gate="mtp.layers.*.mlp.shared_expert.gate_proj.weight",
-                    up="mtp.layers.*.mlp.shared_expert.up_proj.weight",
-                ),
-                AutoMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.mlp.shared_experts.linear_fc2.weight",
-                    hf_param="mtp.layers.*.mlp.shared_expert.down_proj.weight",
-                ),
-                ReplicatedMapping(
-                    megatron_param="language_model.mtp.layers.0.mtp_model_layer.mlp.shared_experts.gate_weight",
-                    hf_param="mtp.layers.0.mlp.shared_expert_gate.weight",
-                ),
-            ]
-        )
+        mtp_layer_param_mappings = {
+            "language_model.mtp.layers.0.{mtp_layer}.mlp.router.weight": "mtp.layers.0.mlp.gate.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.pre_mlp_layernorm.weight": "mtp.layers.0.post_attention_layernorm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.linear_qkv.layer_norm_weight": "mtp.layers.0.input_layernorm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.q_layernorm.weight": "mtp.layers.0.self_attn.q_norm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.k_layernorm.weight": "mtp.layers.0.self_attn.k_norm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.linear_proj.weight": "mtp.layers.0.self_attn.o_proj.weight",
+        }
+        for mtp_layer in _MTP_LAYER_MODULE_NAMES:
+            for megatron_param, hf_param in mtp_layer_param_mappings.items():
+                mapping_list.append(
+                    AutoMapping(megatron_param=megatron_param.format(mtp_layer=mtp_layer), hf_param=hf_param)
+                )
+
+            mapping_list.extend(
+                [
+                    QKVMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.self_attention.linear_qkv.weight",
+                        q="mtp.layers.*.self_attn.q_proj.weight",
+                        k="mtp.layers.*.self_attn.k_proj.weight",
+                        v="mtp.layers.*.self_attn.v_proj.weight",
+                    ),
+                    GatedMLPMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.mlp.experts.linear_fc1.weight*",
+                        gate="mtp.layers.*.mlp.experts.*.gate_proj.weight",
+                        up="mtp.layers.*.mlp.experts.*.up_proj.weight",
+                    ),
+                    AutoMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.mlp.experts.linear_fc2.weight*",
+                        hf_param="mtp.layers.*.mlp.experts.*.down_proj.weight",
+                    ),
+                    GatedMLPMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.mlp.shared_experts.linear_fc1.weight",
+                        gate="mtp.layers.*.mlp.shared_expert.gate_proj.weight",
+                        up="mtp.layers.*.mlp.shared_expert.up_proj.weight",
+                    ),
+                    AutoMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.mlp.shared_experts.linear_fc2.weight",
+                        hf_param="mtp.layers.*.mlp.shared_expert.down_proj.weight",
+                    ),
+                    ReplicatedMapping(
+                        megatron_param=f"language_model.mtp.layers.0.{mtp_layer}.mlp.shared_experts.gate_weight",
+                        hf_param="mtp.layers.0.mlp.shared_expert_gate.weight",
+                    ),
+                ]
+            )
 
         return MegatronMappingRegistry(*mapping_list)
 
@@ -662,30 +730,38 @@ class Qwen35VLBridge(MegatronModelBridge):
             "language_model.mtp.layers.0.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
             "language_model.mtp.layers.0.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
             "language_model.mtp.layers.0.final_layernorm.weight": "mtp.norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.mlp.linear_fc1.layer_norm_weight": "mtp.layers.0.post_attention_layernorm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.mlp.linear_fc2.weight": "mtp.layers.0.mlp.down_proj.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.linear_qkv.layer_norm_weight": "mtp.layers.0.input_layernorm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.q_layernorm.weight": "mtp.layers.0.self_attn.q_norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.k_layernorm.weight": "mtp.layers.0.self_attn.k_norm.weight",
-            "language_model.mtp.layers.0.mtp_model_layer.self_attention.linear_proj.weight": "mtp.layers.0.self_attn.o_proj.weight",
         }
         for megatron_param, hf_param in mtp_param_mappings.items():
             mapping_list.append(AutoMapping(megatron_param=megatron_param, hf_param=hf_param))
 
-        mapping_list.extend(
-            [
-                QKVMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.self_attention.linear_qkv.weight",
-                    q="mtp.layers.*.self_attn.q_proj.weight",
-                    k="mtp.layers.*.self_attn.k_proj.weight",
-                    v="mtp.layers.*.self_attn.v_proj.weight",
-                ),
-                GatedMLPMapping(
-                    megatron_param="language_model.mtp.layers.*.mtp_model_layer.mlp.linear_fc1.weight",
-                    gate="mtp.layers.*.mlp.gate_proj.weight",
-                    up="mtp.layers.*.mlp.up_proj.weight",
-                ),
-            ]
-        )
+        mtp_layer_param_mappings = {
+            "language_model.mtp.layers.0.{mtp_layer}.mlp.linear_fc1.layer_norm_weight": "mtp.layers.0.post_attention_layernorm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.mlp.linear_fc2.weight": "mtp.layers.0.mlp.down_proj.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.linear_qkv.layer_norm_weight": "mtp.layers.0.input_layernorm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.q_layernorm.weight": "mtp.layers.0.self_attn.q_norm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.k_layernorm.weight": "mtp.layers.0.self_attn.k_norm.weight",
+            "language_model.mtp.layers.0.{mtp_layer}.self_attention.linear_proj.weight": "mtp.layers.0.self_attn.o_proj.weight",
+        }
+        for mtp_layer in _MTP_LAYER_MODULE_NAMES:
+            for megatron_param, hf_param in mtp_layer_param_mappings.items():
+                mapping_list.append(
+                    AutoMapping(megatron_param=megatron_param.format(mtp_layer=mtp_layer), hf_param=hf_param)
+                )
+
+            mapping_list.extend(
+                [
+                    QKVMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.self_attention.linear_qkv.weight",
+                        q="mtp.layers.*.self_attn.q_proj.weight",
+                        k="mtp.layers.*.self_attn.k_proj.weight",
+                        v="mtp.layers.*.self_attn.v_proj.weight",
+                    ),
+                    GatedMLPMapping(
+                        megatron_param=f"language_model.mtp.layers.*.{mtp_layer}.mlp.linear_fc1.weight",
+                        gate="mtp.layers.*.mlp.gate_proj.weight",
+                        up="mtp.layers.*.mlp.up_proj.weight",
+                    ),
+                ]
+            )
 
         return MegatronMappingRegistry(*mapping_list)
